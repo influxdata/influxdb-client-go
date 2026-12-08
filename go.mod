@@ -1,6 +1,6 @@
 module github.com/influxdata/influxdb-client-go/v2
 
-go 1.25.0
+go 1.26.0
 
 require (
 	github.com/influxdata/line-protocol v0.0.0-20200327222509-2487e7298839
@@ -9,7 +9,7 @@ require (
 	golang.org/x/net v0.58.0
 )
 
-require software.sslmate.com/src/go-pkcs12 v0.7.4
+require software.sslmate.com/src/go-pkcs12 v0.8.0
 
 require (
 	github.com/apapsch/go-jsonmerge/v2 v2.0.0 // indirect

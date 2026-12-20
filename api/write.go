@@ -70,7 +70,7 @@ type WriteAPIImpl struct {
 }
 
 type writeBuffInfoReq struct {
-	writeBuffLen int
+	respCh chan int
 }
 
 // NewWriteAPI returns new non-blocking write client for writing data to  bucket belonging to org
@@ -130,43 +130,31 @@ func (w *WriteAPIImpl) Flush() {
 	w.service.Flush()
 }
 
+func waitForChannelFlush(infoCh chan writeBuffInfoReq, stopCh chan struct{}) {
+	for {
+		respCh := make(chan int, 1)
+		select {
+		case infoCh <- writeBuffInfoReq{respCh: respCh}:
+		case <-stopCh:
+			return
+		}
+		var writeBuffLen int
+		select {
+		case writeBuffLen = <-respCh:
+		case <-stopCh:
+			return
+		}
+		if writeBuffLen == 0 {
+			break
+		}
+		log.Info("Waiting buffer is flushed")
+		<-time.After(time.Millisecond)
+	}
+}
+
 func (w *WriteAPIImpl) waitForFlushing() {
-	for {
-		select {
-		case w.bufferInfoCh <- writeBuffInfoReq{}:
-		case <-w.bufferStop:
-			return
-		}
-		var writeBuffInfo writeBuffInfoReq
-		select {
-		case writeBuffInfo = <-w.bufferInfoCh:
-		case <-w.bufferStop:
-			return
-		}
-		if writeBuffInfo.writeBuffLen == 0 {
-			break
-		}
-		log.Info("Waiting buffer is flushed")
-		<-time.After(time.Millisecond)
-	}
-	for {
-		select {
-		case w.writeInfoCh <- writeBuffInfoReq{}:
-		case <-w.writeStop:
-			return
-		}
-		var writeBuffInfo writeBuffInfoReq
-		select {
-		case writeBuffInfo = <-w.writeInfoCh:
-		case <-w.writeStop:
-			return
-		}
-		if writeBuffInfo.writeBuffLen == 0 {
-			break
-		}
-		log.Info("Waiting buffer is flushed")
-		<-time.After(time.Millisecond)
-	}
+	waitForChannelFlush(w.bufferInfoCh, w.bufferStop)
+	waitForChannelFlush(w.writeInfoCh, w.writeStop)
 }
 
 func (w *WriteAPIImpl) bufferProc() {
@@ -189,8 +177,7 @@ x:
 			w.flushBuffer()
 			break x
 		case buffInfo := <-w.bufferInfoCh:
-			buffInfo.writeBuffLen = len(w.bufferInfoCh)
-			w.bufferInfoCh <- buffInfo
+			buffInfo.respCh <- len(w.bufferInfoCh)
 		}
 	}
 	log.Info("Buffer proc finished")
@@ -231,8 +218,7 @@ x:
 			log.Info("Write proc: received stop")
 			break x
 		case buffInfo := <-w.writeInfoCh:
-			buffInfo.writeBuffLen = len(w.writeCh)
-			w.writeInfoCh <- buffInfo
+			buffInfo.respCh <- len(w.writeCh)
 		}
 	}
 	log.Info("Write proc finished")

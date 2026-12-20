@@ -52,6 +52,8 @@ type WriteAPIImpl struct {
 	writeBuffer []string
 
 	errCh        chan error
+	errClosed    bool
+	errMu        sync.RWMutex
 	writeCh      chan *iwrite.Batch
 	bufferCh     chan string
 	writeStop    chan struct{}
@@ -62,6 +64,7 @@ type WriteAPIImpl struct {
 	writeInfoCh  chan writeBuffInfoReq
 	writeOptions *write.Options
 	closingMu    *sync.Mutex
+	closed       bool
 	// more appropriate Bool type from sync/atomic cannot be used because it is available since go 1.19
 	isErrChReader int32
 }
@@ -113,15 +116,33 @@ func (w *WriteAPIImpl) Errors() <-chan error {
 // Flush forces all pending writes from the buffer to be sent.
 // Flush also tries sending batches from retry queue without additional retrying.
 func (w *WriteAPIImpl) Flush() {
-	w.bufferFlush <- struct{}{}
+	select {
+	case <-w.bufferStop:
+		return
+	default:
+	}
+	select {
+	case w.bufferFlush <- struct{}{}:
+	case <-w.bufferStop:
+		return
+	}
 	w.waitForFlushing()
 	w.service.Flush()
 }
 
 func (w *WriteAPIImpl) waitForFlushing() {
 	for {
-		w.bufferInfoCh <- writeBuffInfoReq{}
-		writeBuffInfo := <-w.bufferInfoCh
+		select {
+		case w.bufferInfoCh <- writeBuffInfoReq{}:
+		case <-w.bufferStop:
+			return
+		}
+		var writeBuffInfo writeBuffInfoReq
+		select {
+		case writeBuffInfo = <-w.bufferInfoCh:
+		case <-w.bufferStop:
+			return
+		}
 		if writeBuffInfo.writeBuffLen == 0 {
 			break
 		}
@@ -129,8 +150,17 @@ func (w *WriteAPIImpl) waitForFlushing() {
 		<-time.After(time.Millisecond)
 	}
 	for {
-		w.writeInfoCh <- writeBuffInfoReq{}
-		writeBuffInfo := <-w.writeInfoCh
+		select {
+		case w.writeInfoCh <- writeBuffInfoReq{}:
+		case <-w.writeStop:
+			return
+		}
+		var writeBuffInfo writeBuffInfoReq
+		select {
+		case writeBuffInfo = <-w.writeInfoCh:
+		case <-w.writeStop:
+			return
+		}
 		if writeBuffInfo.writeBuffLen == 0 {
 			break
 		}
@@ -214,7 +244,8 @@ x:
 func (w *WriteAPIImpl) Close() {
 	w.closingMu.Lock()
 	defer w.closingMu.Unlock()
-	if w.writeCh != nil {
+	if !w.closed {
+		w.closed = true
 		// Flush outstanding metrics
 		w.Flush()
 
@@ -222,20 +253,43 @@ func (w *WriteAPIImpl) Close() {
 		close(w.bufferStop)
 		<-w.doneCh
 
-		close(w.bufferFlush)
-		close(w.bufferCh)
-
 		// stop and wait for write proc
 		close(w.writeStop)
 		<-w.doneCh
 
-		close(w.writeCh)
-		close(w.writeInfoCh)
-		close(w.bufferInfoCh)
-		w.writeCh = nil
-
+		w.errMu.Lock()
+		w.errClosed = true
 		close(w.errCh)
-		w.errCh = nil
+		w.errMu.Unlock()
+	}
+}
+
+func (w *WriteAPIImpl) sendError(err error) {
+	w.errMu.RLock()
+	defer w.errMu.RUnlock()
+	if w.errClosed {
+		return
+	}
+	select {
+	case <-w.bufferStop:
+		return
+	default:
+	}
+	select {
+	case w.errCh <- err:
+	case <-w.bufferStop:
+	}
+}
+
+func (w *WriteAPIImpl) sendLine(line string) {
+	select {
+	case <-w.bufferStop:
+		return
+	default:
+	}
+	select {
+	case w.bufferCh <- line:
+	case <-w.bufferStop:
 	}
 }
 
@@ -245,7 +299,7 @@ func (w *WriteAPIImpl) Close() {
 func (w *WriteAPIImpl) WriteRecord(line string) {
 	b := []byte(line)
 	b = append(b, 0xa)
-	w.bufferCh <- string(b)
+	w.sendLine(string(b))
 }
 
 // WritePoint writes asynchronously Point into bucket.
@@ -255,11 +309,9 @@ func (w *WriteAPIImpl) WritePoint(point *write.Point) {
 	line, err := w.service.EncodePoints(point)
 	if err != nil {
 		log.Errorf("point encoding error: %s\n", err.Error())
-		if w.errCh != nil {
-			w.errCh <- err
-		}
+		w.sendError(err)
 	} else {
-		w.bufferCh <- line
+		w.sendLine(line)
 	}
 }
 

@@ -312,3 +312,64 @@ func TestWriteApiErrorHeaders(t *testing.T) {
 	wg.Wait()
 	assert.Equal(t, calls, 3)
 }
+
+func TestWriteAPIAfterClose(t *testing.T) {
+	service := test.NewTestService(t, "http://localhost:8888")
+	writeAPI := NewWriteAPI("my-org", "my-bucket", service, write.DefaultOptions().SetBatchSize(5))
+	errCh := writeAPI.Errors()
+
+	writeAPI.Close()
+	// Calling Close twice should stay safe, and range over Errors() should drain cleanly.
+	writeAPI.Close()
+	for range errCh {
+	}
+
+	assert.NotPanics(t, func() {
+		writeAPI.WritePoint(write.NewPoint("test", nil, map[string]interface{}{"v": 1}, time.Now()))
+		writeAPI.WritePoint(write.NewPoint("test", nil, map[string]interface{}{}, time.Now()))
+		writeAPI.WriteRecord("test v=1")
+		writeAPI.Flush()
+	})
+}
+
+func TestWriteAPIConcurrentClose(t *testing.T) {
+	for iter := 0; iter < 20; iter++ {
+		service := test.NewTestService(t, "http://localhost:8888")
+		writeAPI := NewWriteAPI("my-org", "my-bucket", service, write.DefaultOptions().SetBatchSize(2).SetFlushInterval(5))
+		errCh := writeAPI.Errors()
+
+		var errsWg sync.WaitGroup
+		errsWg.Add(1)
+		go func() {
+			defer errsWg.Done()
+			for range errCh {
+			}
+		}()
+
+		var writers sync.WaitGroup
+		for g := 0; g < 4; g++ {
+			writers.Add(1)
+			go func(id int) {
+				defer writers.Done()
+				for i := 0; i < 20; i++ {
+					if i%5 == 0 {
+						writeAPI.WritePoint(write.NewPoint("test", nil, map[string]interface{}{}, time.Now()))
+					} else {
+						writeAPI.WritePoint(write.NewPoint("test", map[string]string{"g": strconv.Itoa(id)}, map[string]interface{}{"v": i}, time.Now()))
+					}
+					if i%7 == 0 {
+						writeAPI.WriteRecord("test v=1")
+					}
+					if i%9 == 0 {
+						writeAPI.Flush()
+					}
+				}
+			}(g)
+		}
+
+		time.Sleep(time.Millisecond)
+		writeAPI.Close()
+		writers.Wait()
+		errsWg.Wait()
+	}
+}

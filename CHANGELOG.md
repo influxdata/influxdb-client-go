@@ -8,6 +8,7 @@
 
 - [#444](https://github.com/influxdata/influxdb-client-go/pull/444) Fix concurrent query URL cache access when sharing a QueryAPI between goroutines.
 - [#452](https://github.com/influxdata/influxdb-client-go/pull/452) Escape quotes, backslashes and `${` in the task name and cron expression when creating a task with `CreateTask`, `CreateTaskWithEvery` and `CreateTaskWithCron`, so they no longer produce invalid Flux.
+- [#461](https://github.com/influxdata/influxdb-client-go/pull/461) Show the server error message instead of a JSON decoding error when the error response contains an `err` field, as returned by Telegraf.
 
 ### CI
 

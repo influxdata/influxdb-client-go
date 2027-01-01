@@ -163,7 +163,14 @@ func (s *service) parseHTTPError(r *http.Response) *Error {
 	// json encoded error
 	ctype, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if ctype == "application/json" {
-		perror.Err = json.NewDecoder(r.Body).Decode(perror)
+		// decode only the server fields, "err" in the body is a string and must not be mapped to Error.Err
+		var serverError struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		}
+		perror.Err = json.NewDecoder(r.Body).Decode(&serverError)
+		perror.Code = serverError.Code
+		perror.Message = serverError.Message
 	} else {
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
